@@ -10,7 +10,7 @@
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Accept",
   "Content-Type": "application/json; charset=utf-8"
 };
@@ -1729,7 +1729,7 @@ export default {
         ok: true,
         status: "connected",
         engine: "ThinkStudy 3-Layer 403-Proof Worker",
-          endpoints: ["/api/yt/ping", "/api/yt/search", "/api/yt/playlist", "/api/yt/channel", "/api/yt/video"],
+          endpoints: ["/api/yt/ping", "/api/yt/search", "/api/yt/playlist", "/api/yt/channel", "/api/yt/video", "/api/ai/verify"],
         ts: Date.now()
       });
     }
@@ -2115,7 +2115,71 @@ export default {
         return resp;
       }
 
-      return jsonResp({ ok: false, error: "Not found. Use /api/yt/ping, /api/yt/search, /api/yt/playlist, /api/yt/channel, or /api/yt/video" }, 404);
+      if (path === "/api/ai/verify") {
+      const apiKey = (env && typeof env.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim()) ? env.GEMINI_API_KEY.trim() : "";
+      if (!apiKey) {
+        return jsonResp({ ok: false, unconfigured: true, error: "GEMINI_API_KEY secret not configured on Worker" }, 200);
+      }
+      let title = (url.searchParams.get("title") || "").trim();
+      let channel = (url.searchParams.get("channel") || "").trim();
+      let kind = (url.searchParams.get("kind") || "video").trim();
+      if (request.method === "POST") {
+        try {
+          const body = await request.json();
+          if (body && typeof body === "object") {
+            if (body.title) title = String(body.title).trim();
+            if (body.channel) channel = String(body.channel).trim();
+            if (body.kind) kind = String(body.kind).trim();
+          }
+        } catch (_) {}
+      }
+      if (!title && !channel) return jsonResp({ ok: false, error: "Missing title or channel" }, 400);
+      const promptText =
+        'You are a strict study-content verifier for an Indian distraction-free study app (UPSC, BPSC, SSC, JEE, NEET, school, college, coding, skills, GK, current affairs). ' +
+        'Decide if this pasted YouTube ' + kind + ' is genuine educational/study/academic/exam-prep/tutorial content. ' +
+        'Title: "' + title.slice(0, 260) + '" | Channel: "' + channel.slice(0, 120) + '". ' +
+        'Reject songs, movies, trailers, comedy, standup, vlogs, pranks, gaming, entertainment gossip, sports highlights, or non-study content. ' +
+        'Reply ONLY valid JSON: {"allow":true,"reason":"short reason"} or {"allow":false,"reason":"short reason"}.';
+      const payload = {
+        contents: [{ role: "user", parts: [{ text: promptText }] }],
+        generationConfig: { temperature: 0.1, maxOutputTokens: 120 }
+      };
+      const endpoints = apiKey.startsWith("AQ.")
+        ? [
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash-lite:generateContent?key=" + encodeURIComponent(apiKey),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.0-flash-lite:generateContent?key=" + encodeURIComponent(apiKey)
+          ]
+        : [
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=" + encodeURIComponent(apiKey),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + encodeURIComponent(apiKey)
+          ];
+      for (const ep of endpoints) {
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+        try {
+          const r = await fetch(ep, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            signal: ctrl ? ctrl.signal : undefined
+          });
+          if (timer) clearTimeout(timer);
+          if (!r.ok) continue;
+          const d = await r.json();
+          const txt = d?.candidates?.[0]?.content?.parts?.map(p => p.text || "").join(" ").trim() || "";
+          const m = txt.match(/\{[\s\S]*\}/);
+          if (m) {
+            const parsed = JSON.parse(m[0]);
+            if (typeof parsed.allow === "boolean") {
+              return jsonResp({ ok: true, allow: parsed.allow, reason: String(parsed.reason || "") }, 200);
+            }
+          }
+        } catch (_) { if (timer) clearTimeout(timer); }
+      }
+      return jsonResp({ ok: false, error: "AI verification temporarily unavailable" }, 502);
+    }
+
+    return jsonResp({ ok: false, error: "Not found. Use /api/yt/ping, /api/yt/search, /api/yt/playlist, /api/yt/channel, /api/yt/video, or /api/ai/verify" }, 404);
     } catch (fatal) {
       return jsonResp({ ok: false, error: String((fatal && fatal.message) || "Worker error") }, 500);
     }
