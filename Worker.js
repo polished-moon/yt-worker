@@ -772,9 +772,10 @@ async function searchViaPublicApis(query, type) {
   throw new Error("All 3 search layers exhausted");
 }
 
-async function playlistViaPublicApis(playlistId) {
+async function playlistViaPublicApis(playlistId, page = 1) {
+  const pNum = Math.max(1, parseInt(page, 10) || 1);
   const invTasks = INVIDIOUS_INSTANCES.map(async (base) => {
-    const u = `${base}/api/v1/playlists/${encodeURIComponent(playlistId)}`;
+    const u = `${base}/api/v1/playlists/${encodeURIComponent(playlistId)}?page=${pNum}`;
     const res = await fetchWithTimeout(u, { headers: { "Accept": "application/json" } }, 4500);
     if (!res.ok) throw new Error("Inv HTTP " + res.status);
     const d = await res.json();
@@ -811,7 +812,7 @@ async function playlistViaPublicApis(playlistId) {
         itemCount: Number(d.videoCount) || videos.length
       },
       videos,
-      nextPageToken: "",
+      nextPageToken: (videos.length >= 90 || (Number(d.videoCount) > pNum * 100)) ? ("invpage::" + (pNum + 1)) : "",
       source: "invidious"
     };
   });
@@ -864,7 +865,7 @@ async function playlistViaPublicApis(playlistId) {
     };
   });
 
-  return await Promise.any([...invTasks, ...pipedTasks]);
+  return await Promise.any(pNum > 1 ? invTasks : [...invTasks, ...pipedTasks]);
 }
 
 
@@ -1716,6 +1717,7 @@ export default {
       if (path === "/api/yt/playlist") {
         const id = (url.searchParams.get("id") || "").trim();
         const token = (url.searchParams.get("token") || "").trim();
+        const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
 
         if (!id && !token) {
           return jsonResp({ ok: false, error: "Missing playlist id or token" }, 400);
@@ -1731,8 +1733,17 @@ export default {
           }
           return (e && e.message) ? String(e.message) : String(e || "Failed");
         };
-        if (token) {
-          if (token.startsWith("piped::") && id) {
+        if (token || page > 1) {
+          if (token.startsWith("invpage::") && id) {
+            const invP = Math.max(2, parseInt(token.slice(9), 10) || page || 2);
+            try {
+              const pub = await playlistViaPublicApis(id, invP);
+              result = pub;
+              source = pub.source || "invidious";
+            } catch (e) {
+              errors.push("L3:" + fmtErr(e));
+            }
+          } else if (token.startsWith("piped::") && id) {
             try {
               const parts = token.split("::");
               const pipedBase = decodeURIComponent(parts[1] || "");
@@ -1775,14 +1786,34 @@ export default {
               };
               source = "piped";
             } catch (e) {
-              errors.push("L3:" + fmtErr(e));
+              errors.push("L3-Piped:" + fmtErr(e));
+              try {
+                const pubInv = await playlistViaPublicApis(id, Math.max(2, page));
+                result = pubInv;
+                source = pubInv.source || "invidious";
+              } catch (eInv) {
+                errors.push("L3-Inv:" + fmtErr(eInv));
+              }
             }
           } else {
-            try {
-              result = await playlistViaInnerTube(id, token);
-              source = "innertube";
-            } catch (e) {
-              errors.push("L2:" + fmtErr(e));
+            if (token) {
+              try {
+                result = await playlistViaInnerTube(id, token);
+                source = "innertube";
+              } catch (e) {
+                errors.push("L2:" + fmtErr(e));
+              }
+            }
+            // 403-Proof Fallback for Page 2+ (101-200, 201-300, ... unlimited): if InnerTube fails/403s, fall back to Invidious ?page=N
+            if ((!result || !result.videos || !result.videos.length) && id) {
+              const fallbackPage = Math.max(2, page);
+              try {
+                const pub = await playlistViaPublicApis(id, fallbackPage);
+                result = pub;
+                source = pub.source || "invidious";
+              } catch (e3) {
+                errors.push("L3:" + fmtErr(e3));
+              }
             }
           }
         } else {
@@ -1824,12 +1855,18 @@ export default {
           return jsonResp({ ok: false, error: errors.join(" | ") || "Playlist unavailable" }, 502);
         }
 
+        let outNextTok = result.nextPageToken || "";
+        const totalExpected = Number((result.meta && result.meta.itemCount) || 0);
+        if (!outNextTok && id && (result.videos.length >= 95 || (page === 1 && totalExpected > result.videos.length))) {
+          outNextTok = "invpage::" + (page + 1);
+        }
         const resp = jsonResp({
           ok: true,
           source,
+          page,
           meta: result.meta || { id },
           videos: result.videos,
-          nextPageToken: result.nextPageToken || ""
+          nextPageToken: outNextTok
         }, 200, 600);
         ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
