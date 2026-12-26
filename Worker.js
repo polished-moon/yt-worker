@@ -572,6 +572,95 @@ async function playlistViaHtml(playlistId) {
   return best;
 }
 
+
+// Layer 1B: 403-Proof Unlimited Playlist Pagination via YouTube Watch-Page HTML Sliding Window
+// Fetching /watch?v=<lastVideoId>&list=<playlistId> embeds playlistPanelRenderer centered on <lastVideoId>,
+// containing the next ~100 videos directly in pure HTML (bypasses InnerTube 403 & dead Invidious mirrors!)
+function findPlaylistPanelNode(root) {
+  if (!root || typeof root !== "object") return null;
+  if (root.playlist && root.playlist.playlist) return root.playlist.playlist;
+  if (root.playlistPanelRenderer) return root.playlistPanelRenderer;
+  if (Array.isArray(root)) {
+    for (const el of root) {
+      const f = findPlaylistPanelNode(el);
+      if (f) return f;
+    }
+    return null;
+  }
+  for (const k of Object.keys(root)) {
+    if (k === "trackingParams" || k === "clickTrackingParams" || k === "secondaryResults") continue;
+    const f = findPlaylistPanelNode(root[k]);
+    if (f) return f;
+  }
+  return null;
+}
+
+async function playlistViaWatchWindow(playlistId, anchorVideoId) {
+  if (!playlistId || !anchorVideoId || !/^[A-Za-z0-9_-]{11}$/.test(anchorVideoId)) {
+    throw new Error("Missing anchor videoId for watch-window pagination");
+  }
+  const url = `https://www.youtube.com/watch?v=${encodeURIComponent(anchorVideoId)}&list=${encodeURIComponent(playlistId)}&hl=en&gl=IN`;
+  const res = await fetchWithTimeout(url, {
+    headers: {
+      "User-Agent": BROWSER_UA,
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Cookie": YT_COOKIE
+    }
+  }, 6500);
+  if (!res.ok) throw new Error("WatchWindow HTML HTTP " + res.status);
+  const htmlText = await res.text();
+  const data = extractYtInitialData(htmlText);
+  if (!data) throw new Error("WatchWindow ytInitialData missing");
+
+  const panelNode = findPlaylistPanelNode(data);
+  if (!panelNode) throw new Error("WatchWindow playlistPanelRenderer missing");
+
+  const parsed = collectPlaylistData(panelNode, playlistId);
+  const allVids = parsed.videos || [];
+  if (!allVids.length) throw new Error("WatchWindow panel returned 0 videos");
+
+  // Extract total videos count from panelNode if available
+  const panelTotal = Number(panelNode.totalVideos || 0);
+  if (panelTotal > 0) parsed.meta.itemCount = Math.max(parsed.meta.itemCount || 0, panelTotal);
+
+  const anchorIdx = allVids.findIndex((v) => v && v.id === anchorVideoId);
+  if (anchorIdx === -1) {
+    // Anchor wasn't found in panel; return all videos so client deduplicates
+    return {
+      meta: parsed.meta,
+      videos: allVids,
+      nextPageToken: ""
+    };
+  }
+
+  const afterVids = allVids.slice(anchorIdx + 1);
+  if (!afterVids.length) {
+    // Cleanly reached the very last video of the playlist!
+    return {
+      meta: parsed.meta,
+      videos: [],
+      nextPageToken: "",
+      reachedEnd: true
+    };
+  }
+
+  // Find last playable video ID in this new batch for the next sliding window page
+  let nextAnchor = "";
+  for (let i = afterVids.length - 1; i >= 0; i--) {
+    if (afterVids[i] && !afterVids[i].isUnavailable && /^[A-Za-z0-9_-]{11}$/.test(afterVids[i].id || "")) {
+      nextAnchor = afterVids[i].id;
+      break;
+    }
+  }
+  const hasMoreLikely = afterVids.length >= 25 || (panelTotal > 0 && panelNode.currentIndex !== undefined && (Number(panelNode.currentIndex) + afterVids.length + 1) < panelTotal);
+  return {
+    meta: parsed.meta,
+    videos: afterVids,
+    nextPageToken: (hasMoreLikely && nextAnchor) ? ("watchwin::" + nextAnchor) : ""
+  };
+}
+
 /* ================= LAYER 2: MULTI-CLIENT INNERTUBE ================= */
 async function innerTubePost(endpoint, bodyObj, clientType = "WEB") {
   const clients = {
@@ -776,7 +865,7 @@ async function playlistViaPublicApis(playlistId, page = 1) {
   const pNum = Math.max(1, parseInt(page, 10) || 1);
   const invTasks = INVIDIOUS_INSTANCES.map(async (base) => {
     const u = `${base}/api/v1/playlists/${encodeURIComponent(playlistId)}?page=${pNum}`;
-    const res = await fetchWithTimeout(u, { headers: { "Accept": "application/json" } }, 4500);
+    const res = await fetchWithTimeout(u, { headers: { "Accept": "application/json" } }, 7500);
     if (!res.ok) throw new Error("Inv HTTP " + res.status);
     const d = await res.json();
     const arr = Array.isArray(d && d.videos) ? d.videos : [];
@@ -819,7 +908,7 @@ async function playlistViaPublicApis(playlistId, page = 1) {
 
   const pipedTasks = PIPED_INSTANCES.map(async (base) => {
     const u = `${base}/playlists/${encodeURIComponent(playlistId)}`;
-    const res = await fetchWithTimeout(u, { headers: { "Accept": "application/json" } }, 4500);
+    const res = await fetchWithTimeout(u, { headers: { "Accept": "application/json" } }, 7500);
     if (!res.ok) throw new Error("Piped HTTP " + res.status);
     const d = await res.json();
     const arr = Array.isArray(d && d.relatedStreams) ? d.relatedStreams : [];
@@ -1095,7 +1184,7 @@ async function channelViaPublicApis(channelId, tab) {
     const u = tab === "playlists"
       ? `${base}/api/v1/channels/${encodeURIComponent(channelId)}/playlists`
       : `${base}/api/v1/channels/${encodeURIComponent(channelId)}`;
-    const res = await fetchWithTimeout(u, { headers: { "Accept": "application/json" } }, 4500);
+    const res = await fetchWithTimeout(u, { headers: { "Accept": "application/json" } }, 7500);
     if (!res.ok) throw new Error("Inv CH HTTP " + res.status);
     const d = await res.json();
     const meta = {
@@ -1718,6 +1807,7 @@ export default {
         const id = (url.searchParams.get("id") || "").trim();
         const token = (url.searchParams.get("token") || "").trim();
         const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
+        const lastVid = (url.searchParams.get("lastVid") || "").trim();
 
         if (!id && !token) {
           return jsonResp({ ok: false, error: "Missing playlist id or token" }, 400);
@@ -1733,8 +1823,24 @@ export default {
           }
           return (e && e.message) ? String(e.message) : String(e || "Failed");
         };
-        if (token || page > 1) {
-          if (token.startsWith("invpage::") && id) {
+        if (token || page > 1 || lastVid) {
+          // Layer 1B FIRST: 403-Proof HTML Watch-Window Pagination (uses last playable video ID -> next ~100 videos from pure YouTube HTML!)
+          const anchorVid = token.startsWith("watchwin::") ? token.slice(10) : lastVid;
+          if (anchorVid && id && /^[A-Za-z0-9_-]{11}$/.test(anchorVid)) {
+            try {
+              const ww = await playlistViaWatchWindow(id, anchorVid);
+              if (ww && (ww.reachedEnd || (Array.isArray(ww.videos) && ww.videos.length > 0))) {
+                result = ww;
+                source = "html-window";
+              }
+            } catch (eWw) {
+              errors.push("L1B:" + fmtErr(eWw));
+            }
+          }
+
+          if (result) {
+            // Already succeeded via Layer 1B HTML Sliding Window!
+          } else if (token.startsWith("invpage::") && id) {
             const invP = Math.max(2, parseInt(token.slice(9), 10) || page || 2);
             try {
               const pub = await playlistViaPublicApis(id, invP);
@@ -1851,14 +1957,22 @@ export default {
           }
         }
 
-        if (!result || !result.videos || !result.videos.length) {
+        if (!result || (!result.reachedEnd && (!result.videos || !result.videos.length))) {
           return jsonResp({ ok: false, error: errors.join(" | ") || "Playlist unavailable" }, 502);
         }
 
         let outNextTok = result.nextPageToken || "";
         const totalExpected = Number((result.meta && result.meta.itemCount) || 0);
-        if (!outNextTok && id && (result.videos.length >= 95 || (page === 1 && totalExpected > result.videos.length))) {
-          outNextTok = "invpage::" + (page + 1);
+        if (!result.reachedEnd && !outNextTok && id && (result.videos.length >= 85 || (page === 1 && totalExpected > result.videos.length))) {
+          let lastPlayable = "";
+          for (let li = result.videos.length - 1; li >= 0; li--) {
+            const rv = result.videos[li];
+            if (rv && !rv.isUnavailable && /^[A-Za-z0-9_-]{11}$/.test(rv.id || "")) {
+              lastPlayable = rv.id;
+              break;
+            }
+          }
+          outNextTok = lastPlayable ? ("watchwin::" + lastPlayable) : ("invpage::" + (page + 1));
         }
         const resp = jsonResp({
           ok: true,
