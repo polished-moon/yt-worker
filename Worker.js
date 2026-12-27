@@ -1734,11 +1734,27 @@ export default {
       });
     }
 
-    // Check Cloudflare Edge Cache (10-min cache = ~15ms responses)
-    const cache = caches.default;
-    const cacheKey = new Request(url.toString(), { method: "GET" });
-    const cached = await cache.match(cacheKey);
-    if (cached) return cached;
+    // Check Cloudflare Edge Cache (10-min cache = ~15ms responses; GET-only, never cache /api/ai/verify)
+    const cache = (typeof caches !== "undefined" && caches.default) ? caches.default : null;
+    const isCacheableGet = request.method === "GET" && path !== "/api/ai/verify";
+    const cacheKey = isCacheableGet ? new Request(url.toString(), { method: "GET" }) : null;
+    if (cache && cacheKey) {
+      try {
+        const cached = await cache.match(cacheKey);
+        if (cached) return cached;
+      } catch (_) {}
+    }
+    const safeCachePut = (respObj) => {
+      if (cache && cacheKey && respObj && ctx && typeof ctx.waitUntil === "function") {
+        try { ctx.waitUntil(cache.put(cacheKey, respObj.clone()).catch(() => {})); } catch (_) {}
+      }
+    };
+    const fmtWorkerErr = (e) => {
+      if (e && Array.isArray(e.errors) && e.errors.length) {
+        return e.errors.map((x) => (x && x.message) || String(x)).filter(Boolean).slice(0, 2).join(", ");
+      }
+      return (e && e.message) ? String(e.message) : String(e || "Failed");
+    };
 
     try {
       // 2. Search endpoint (/api/yt/search?type=video|playlist&q=...&live=0|1&token=...)
@@ -1761,7 +1777,7 @@ export default {
             result = await searchViaInnerTube(q, type, liveOnly, token);
             source = "innertube";
           } catch (e) {
-            errors.push("L2:" + e.message);
+            errors.push("L2:" + fmtWorkerErr(e));
           }
         } else {
           // Layer 1: Direct YouTube HTML ytInitialData (403-proof)
@@ -1769,20 +1785,20 @@ export default {
             result = await searchViaHtml(q, type, liveOnly);
             source = "html";
           } catch (e1) {
-            errors.push("L1:" + e1.message);
+            errors.push("L1:" + fmtWorkerErr(e1));
             // Layer 2: Updated Multi-Client InnerTube
             try {
               result = await searchViaInnerTube(q, type, liveOnly, "");
               source = "innertube";
             } catch (e2) {
-              errors.push("L2:" + e2.message);
+              errors.push("L2:" + fmtWorkerErr(e2));
               // Layer 3: Public Invidious + Piped APIs
               try {
                 const pub = await searchViaPublicApis(q, type);
                 result = { items: pub.items, nextPageToken: pub.nextPageToken };
                 source = pub.source;
               } catch (e3) {
-                errors.push("L3:" + e3.message);
+                errors.push("L3:" + fmtWorkerErr(e3));
               }
             }
           }
@@ -1798,13 +1814,13 @@ export default {
           items: result.items,
           nextPageToken: result.nextPageToken || ""
         }, 200, 600);
-        ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+        safeCachePut(resp);
         return resp;
       }
 
       // 3. Playlist endpoint (/api/yt/playlist?id=...&token=...)
       if (path === "/api/yt/playlist") {
-        const id = (url.searchParams.get("id") || "").trim();
+        const id = (url.searchParams.get("id") || url.searchParams.get("list") || "").trim();
         const token = (url.searchParams.get("token") || "").trim();
         const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
         const lastVid = (url.searchParams.get("lastVid") || "").trim();
@@ -1853,6 +1869,7 @@ export default {
             try {
               const parts = token.split("::");
               const pipedBase = decodeURIComponent(parts[1] || "");
+              if (!PIPED_INSTANCES.includes(pipedBase)) throw new Error("Untrusted Piped host");
               const np = parts.slice(2).join("::");
               const npUrl = `${pipedBase}/nextpage/playlists/${encodeURIComponent(id)}?nextpage=${encodeURIComponent(np)}`;
               const res = await fetchWithTimeout(npUrl, { headers: { "Accept": "application/json" } }, 5000);
@@ -1982,7 +1999,7 @@ export default {
           videos: result.videos,
           nextPageToken: outNextTok
         }, 200, 600);
-        ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+        safeCachePut(resp);
         return resp;
       }
 
@@ -2058,7 +2075,7 @@ export default {
           playlists: result.playlists || [],
           nextPageToken: result.nextPageToken || ""
         }, 200, 600);
-        ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+        safeCachePut(resp);
         return resp;
       }
 
@@ -2105,13 +2122,19 @@ export default {
           return jsonResp({ ok: false, error: errors.join(" | ") || "Video metadata unavailable" }, 502);
         }
 
+        const vObj = Object.assign({}, result.video);
+        if (!vObj.thumbnail && vObj.thumb) vObj.thumbnail = vObj.thumb;
+        if (!vObj.durationLabel && vObj.durationText) vObj.durationLabel = vObj.durationText;
+        if (typeof vObj.viewsCount !== "number" && typeof vObj.views === "number") vObj.viewsCount = vObj.views;
+        if (!vObj.viewsLabel && vObj.viewsText) vObj.viewsLabel = vObj.viewsText;
+        if (!vObj.uploadAgo && vObj.publishedText) vObj.uploadAgo = vObj.publishedText;
         const resp = jsonResp({
           ok: true,
           source,
-          video: result.video,
+          video: vObj,
           related: includeRelated ? (result.related || []) : []
         }, 200, 600);
-        ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+        safeCachePut(resp);
         return resp;
       }
 
